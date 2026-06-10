@@ -1,0 +1,223 @@
+import { supabase } from "@/integrations/supabase/client";
+import { store, type Kind, type State } from "./store";
+import type { Cliente, Dossie, Projeto } from "./geraldi-data";
+
+type RemoteRow = {
+  user_id: string;
+  kind: "cliente" | "dossie" | "projeto" | "branding";
+  record_id: string;
+  payload: any;
+  deleted: boolean;
+  updated_at_ms: number;
+};
+
+let inFlight: Promise<void> | null = null;
+let intervalId: number | null = null;
+
+function getUserId(): string | null {
+  return store.getSnapshot().sync.userId ?? null;
+}
+
+export async function syncNow(): Promise<void> {
+  if (inFlight) return inFlight;
+  const userId = getUserId();
+  if (!userId) return;
+  if (typeof navigator !== "undefined" && !navigator.onLine) {
+    store._setSync({ status: "offline" });
+    return;
+  }
+  inFlight = doSync(userId).finally(() => {
+    inFlight = null;
+  });
+  return inFlight;
+}
+
+async function doSync(userId: string) {
+  store._setSync({ status: "syncing", lastError: undefined });
+  try {
+    const s = store.getSnapshot();
+    // 1. Pull remote changes since lastPulledAt
+    const { data: remoteRows, error: pullErr } = await supabase
+      .from("app_records")
+      .select("*")
+      .eq("user_id", userId)
+      .gt("updated_at_ms", s.lastPulledAt);
+
+    if (pullErr) throw pullErr;
+
+    let maxRemoteTs = s.lastPulledAt;
+    const next: Partial<State> = {
+      clientes: [...s.clientes],
+      dossies: [...s.dossies],
+      projetos: [...s.projetos],
+      branding: { ...s.branding },
+      meta: {
+        cliente: { ...s.meta.cliente },
+        dossie: { ...s.meta.dossie },
+        projeto: { ...s.meta.projeto },
+        branding: s.meta.branding,
+      },
+      tombstones: {
+        cliente: { ...s.tombstones.cliente },
+        dossie: { ...s.tombstones.dossie },
+        projeto: { ...s.tombstones.projeto },
+      },
+    };
+
+    for (const row of (remoteRows ?? []) as RemoteRow[]) {
+      if (row.updated_at_ms > maxRemoteTs) maxRemoteTs = row.updated_at_ms;
+      if (row.kind === "branding") {
+        if (row.updated_at_ms > next.meta!.branding) {
+          if (!row.deleted) next.branding = row.payload;
+          next.meta!.branding = row.updated_at_ms;
+        }
+        continue;
+      }
+      mergeRemote(row, next);
+    }
+
+    // 2. Push local changes since lastPushedAt
+    const pushRows = buildPushRows(s, userId);
+
+    if (pushRows.length > 0) {
+      const { error: pushErr } = await supabase
+        .from("app_records")
+        .upsert(pushRows, { onConflict: "user_id,kind,record_id" });
+      if (pushErr) throw pushErr;
+    }
+
+    const newSyncTs = Date.now();
+    store._replaceAll({
+      ...next,
+      lastPulledAt: Math.max(maxRemoteTs, s.lastPulledAt),
+      lastPushedAt: newSyncTs,
+    });
+    store._setSync({ status: "idle", lastSyncedAt: newSyncTs, lastError: undefined });
+  } catch (e: any) {
+    store._setSync({ status: "error", lastError: e?.message ?? String(e) });
+  }
+}
+
+function mergeRemote(row: RemoteRow, next: Partial<State>) {
+  const kind = row.kind as Kind;
+  const idField = kind === "cliente" ? "id_cliente" : kind === "dossie" ? "id_imovel" : "id_projeto";
+  const list = kind === "cliente" ? next.clientes! : kind === "dossie" ? next.dossies! : next.projetos!;
+  const metaMap = next.meta![kind];
+  const tombMap = next.tombstones![kind];
+  const localTs = metaMap[row.record_id] ?? tombMap[row.record_id] ?? 0;
+  if (row.updated_at_ms <= localTs) return;
+
+  // Remove existing
+  const idx = list.findIndex((x: any) => x[idField] === row.record_id);
+  if (idx >= 0) list.splice(idx, 1);
+
+  if (row.deleted) {
+    delete metaMap[row.record_id];
+    tombMap[row.record_id] = row.updated_at_ms;
+  } else {
+    list.unshift(row.payload);
+    metaMap[row.record_id] = row.updated_at_ms;
+    delete tombMap[row.record_id];
+  }
+}
+
+function buildPushRows(s: State, userId: string): RemoteRow[] {
+  const rows: any[] = [];
+  const since = s.lastPushedAt;
+
+  const collect = (
+    kind: Kind,
+    list: any[],
+    idField: string,
+    metaMap: Record<string, number>,
+    tombMap: Record<string, number>,
+  ) => {
+    for (const item of list) {
+      const ts = metaMap[item[idField]];
+      if (ts && ts > since) {
+        rows.push({
+          user_id: userId,
+          kind,
+          record_id: item[idField],
+          payload: item,
+          deleted: false,
+          updated_at_ms: ts,
+        });
+      }
+    }
+    for (const [id, ts] of Object.entries(tombMap)) {
+      if (ts > since) {
+        rows.push({
+          user_id: userId,
+          kind,
+          record_id: id,
+          payload: {},
+          deleted: true,
+          updated_at_ms: ts,
+        });
+      }
+    }
+  };
+
+  collect("cliente", s.clientes, "id_cliente", s.meta.cliente, s.tombstones.cliente);
+  collect("dossie", s.dossies, "id_imovel", s.meta.dossie, s.tombstones.dossie);
+  collect("projeto", s.projetos, "id_projeto", s.meta.projeto, s.tombstones.projeto);
+
+  if (s.meta.branding > since) {
+    rows.push({
+      user_id: userId,
+      kind: "branding",
+      record_id: "default",
+      payload: s.branding,
+      deleted: false,
+      updated_at_ms: s.meta.branding,
+    });
+  }
+
+  return rows;
+}
+
+/** Initialize listeners: auth changes, online/offline, periodic auto-sync. */
+export function initSync() {
+  if (typeof window === "undefined") return;
+
+  supabase.auth.getSession().then(({ data }) => {
+    const u = data.session?.user;
+    if (u) {
+      store._setSync({ userId: u.id, userEmail: u.email ?? undefined });
+      void syncNow();
+    }
+  });
+
+  supabase.auth.onAuthStateChange((event, session) => {
+    const u = session?.user;
+    if (event === "SIGNED_IN" || event === "TOKEN_REFRESHED" || event === "USER_UPDATED") {
+      if (u) {
+        store._setSync({ userId: u.id, userEmail: u.email ?? undefined });
+        void syncNow();
+      }
+    } else if (event === "SIGNED_OUT") {
+      store._setSync({ userId: undefined, userEmail: undefined, status: "idle" });
+    }
+  });
+
+  window.addEventListener("online", () => {
+    store._setSync({ status: "idle" });
+    void syncNow();
+  });
+  window.addEventListener("offline", () => {
+    store._setSync({ status: "offline" });
+  });
+
+  // Periodic auto-sync every 60s
+  intervalId = window.setInterval(() => {
+    if (getUserId() && navigator.onLine) void syncNow();
+  }, 60_000);
+}
+
+export function teardownSync() {
+  if (intervalId !== null) {
+    window.clearInterval(intervalId);
+    intervalId = null;
+  }
+}

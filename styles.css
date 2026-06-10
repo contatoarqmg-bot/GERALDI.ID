@@ -1,0 +1,292 @@
+import { useSyncExternalStore } from "react";
+import {
+  clientes as seedClientes,
+  dossies as seedDossies,
+  projetos as seedProjetos,
+  type Cliente,
+  type Dossie,
+  type Projeto,
+} from "./geraldi-data";
+
+const KEY = "geraldiarq.state.v2";
+
+export type Branding = {
+  logoUrl: string;
+  geraldiAvatar: string;
+  geraldiName: string;
+  geraldiRole: string;
+};
+
+const DEFAULT_BRANDING: Branding = {
+  logoUrl: "",
+  geraldiAvatar: "",
+  geraldiName: "Arq. Geraldi",
+  geraldiRole: "Consultor Sênior",
+};
+
+export type SyncStatus = "idle" | "syncing" | "offline" | "error";
+
+export type Kind = "cliente" | "dossie" | "projeto";
+
+type Meta = Record<string, number>; // record_id -> updated_at_ms
+
+export type SyncInfo = {
+  status: SyncStatus;
+  lastSyncedAt: number; // last successful sync timestamp (ms)
+  lastError?: string;
+  userId?: string;
+  userEmail?: string;
+};
+
+export type State = {
+  clientes: Cliente[];
+  dossies: Dossie[];
+  projetos: Projeto[];
+  branding: Branding;
+  // sync metadata (persisted)
+  meta: {
+    cliente: Meta;
+    dossie: Meta;
+    projeto: Meta;
+    branding: number;
+  };
+  tombstones: {
+    cliente: Meta;
+    dossie: Meta;
+    projeto: Meta;
+  };
+  lastPushedAt: number;
+  lastPulledAt: number;
+  // runtime (not persisted)
+  sync: SyncInfo;
+};
+
+function emptyMeta() {
+  return { cliente: {}, dossie: {}, projeto: {}, branding: 0 };
+}
+function emptyTombs() {
+  return { cliente: {}, dossie: {}, projeto: {} };
+}
+
+function defaultState(): State {
+  return {
+    clientes: seedClientes,
+    dossies: seedDossies,
+    projetos: seedProjetos,
+    branding: DEFAULT_BRANDING,
+    meta: emptyMeta(),
+    tombstones: emptyTombs(),
+    lastPushedAt: 0,
+    lastPulledAt: 0,
+    sync: { status: "idle", lastSyncedAt: 0 },
+  };
+}
+
+function loadInitial(): State {
+  const base = defaultState();
+  if (typeof window === "undefined") return base;
+  try {
+    const raw = window.localStorage.getItem(KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<State>;
+      return {
+        ...base,
+        ...parsed,
+        branding: { ...DEFAULT_BRANDING, ...(parsed.branding ?? {}) },
+        meta: { ...emptyMeta(), ...(parsed.meta ?? {}) },
+        tombstones: { ...emptyTombs(), ...(parsed.tombstones ?? {}) },
+        sync: { status: "idle", lastSyncedAt: parsed.lastPulledAt ?? 0 },
+      };
+    }
+    // Migrate v1 -> v2
+    const legacy = window.localStorage.getItem("geraldiarq.state.v1");
+    if (legacy) {
+      const parsed = JSON.parse(legacy) as Partial<State>;
+      return {
+        ...base,
+        ...parsed,
+        branding: { ...DEFAULT_BRANDING, ...(parsed.branding ?? {}) },
+        meta: emptyMeta(),
+        tombstones: emptyTombs(),
+        lastPushedAt: 0,
+        lastPulledAt: 0,
+        sync: { status: "idle", lastSyncedAt: 0 },
+      };
+    }
+  } catch {
+    /* ignore */
+  }
+  return base;
+}
+
+let state: State = loadInitial();
+const listeners = new Set<() => void>();
+
+function persist() {
+  if (typeof window === "undefined") return;
+  try {
+    // Don't persist transient sync field's runtime errors but keep timestamps
+    const { sync, ...rest } = state;
+    window.localStorage.setItem(KEY, JSON.stringify({ ...rest, _syncLast: sync.lastSyncedAt }));
+  } catch {
+    /* ignore */
+  }
+}
+
+function emit() {
+  persist();
+  listeners.forEach((l) => l());
+}
+
+function setState(next: State) {
+  state = next;
+  emit();
+}
+
+function uid(prefix: string) {
+  return `${prefix}_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+}
+
+function now() {
+  return Date.now();
+}
+
+export const store = {
+  subscribe(listener: () => void) {
+    listeners.add(listener);
+    return () => listeners.delete(listener);
+  },
+  getSnapshot(): State {
+    return state;
+  },
+  getServerSnapshot(): State {
+    return defaultState();
+  },
+
+  // ---- sync runtime ----
+  _setSync(patch: Partial<SyncInfo>) {
+    setState({ ...state, sync: { ...state.sync, ...patch } });
+  },
+  _replaceAll(next: Partial<Pick<State, "clientes" | "dossies" | "projetos" | "branding" | "meta" | "tombstones" | "lastPushedAt" | "lastPulledAt">>) {
+    setState({ ...state, ...next });
+  },
+
+  setBranding(patch: Partial<Branding>) {
+    setState({
+      ...state,
+      branding: { ...state.branding, ...patch },
+      meta: { ...state.meta, branding: now() },
+    });
+  },
+
+  // Clientes
+  upsertCliente(input: Omit<Cliente, "id_cliente"> & { id_cliente?: string }) {
+    const id = input.id_cliente ?? uid("cli");
+    const existing = state.clientes.find((c) => c.id_cliente === id);
+    const cliente: Cliente = { ...input, id_cliente: id };
+    const ts = now();
+    setState({
+      ...state,
+      clientes: existing
+        ? state.clientes.map((c) => (c.id_cliente === id ? cliente : c))
+        : [cliente, ...state.clientes],
+      meta: { ...state.meta, cliente: { ...state.meta.cliente, [id]: ts } },
+      tombstones: { ...state.tombstones, cliente: omit(state.tombstones.cliente, id) },
+    });
+    return id;
+  },
+  deleteCliente(id: string) {
+    const ts = now();
+    setState({
+      ...state,
+      clientes: state.clientes.filter((c) => c.id_cliente !== id),
+      dossies: state.dossies.filter((d) => d.cliente_proprietario !== id),
+      projetos: state.projetos.filter((p) => p.cliente_vinculado !== id),
+      meta: {
+        ...state.meta,
+        cliente: omit(state.meta.cliente, id),
+      },
+      tombstones: {
+        ...state.tombstones,
+        cliente: { ...state.tombstones.cliente, [id]: ts },
+      },
+    });
+  },
+
+  // Dossiês
+  upsertDossie(input: Omit<Dossie, "id_imovel"> & { id_imovel?: string }) {
+    const id = input.id_imovel ?? uid("dos");
+    const existing = state.dossies.find((d) => d.id_imovel === id);
+    const dossie: Dossie = { ...input, id_imovel: id };
+    const ts = now();
+    setState({
+      ...state,
+      dossies: existing
+        ? state.dossies.map((d) => (d.id_imovel === id ? dossie : d))
+        : [dossie, ...state.dossies],
+      meta: { ...state.meta, dossie: { ...state.meta.dossie, [id]: ts } },
+      tombstones: { ...state.tombstones, dossie: omit(state.tombstones.dossie, id) },
+    });
+    return id;
+  },
+  deleteDossie(id: string) {
+    const ts = now();
+    setState({
+      ...state,
+      dossies: state.dossies.filter((d) => d.id_imovel !== id),
+      projetos: state.projetos.filter((p) => p.imovel_vinculado !== id),
+      meta: { ...state.meta, dossie: omit(state.meta.dossie, id) },
+      tombstones: { ...state.tombstones, dossie: { ...state.tombstones.dossie, [id]: ts } },
+    });
+  },
+
+  // Projetos
+  upsertProjeto(input: Omit<Projeto, "id_projeto"> & { id_projeto?: string }) {
+    const id = input.id_projeto ?? uid("prj");
+    const existing = state.projetos.find((p) => p.id_projeto === id);
+    const projeto: Projeto = { ...input, id_projeto: id };
+    const ts = now();
+    setState({
+      ...state,
+      projetos: existing
+        ? state.projetos.map((p) => (p.id_projeto === id ? projeto : p))
+        : [projeto, ...state.projetos],
+      meta: { ...state.meta, projeto: { ...state.meta.projeto, [id]: ts } },
+      tombstones: { ...state.tombstones, projeto: omit(state.tombstones.projeto, id) },
+    });
+    return id;
+  },
+  deleteProjeto(id: string) {
+    const ts = now();
+    setState({
+      ...state,
+      projetos: state.projetos.filter((p) => p.id_projeto !== id),
+      meta: { ...state.meta, projeto: omit(state.meta.projeto, id) },
+      tombstones: { ...state.tombstones, projeto: { ...state.tombstones.projeto, [id]: ts } },
+    });
+  },
+
+  resetSeed() {
+    setState(defaultState());
+  },
+};
+
+function omit<T extends Record<string, number>>(obj: T, key: string): T {
+  if (!(key in obj)) return obj;
+  const copy = { ...obj };
+  delete copy[key];
+  return copy;
+}
+
+export function useStore<T>(selector: (s: State) => T): T {
+  return useSyncExternalStore(
+    store.subscribe,
+    () => selector(store.getSnapshot()),
+    () => selector(store.getServerSnapshot()),
+  );
+}
+
+export const liveLookups = {
+  getClienteById: (id: string) => store.getSnapshot().clientes.find((c) => c.id_cliente === id),
+  getDossieById: (id: string) => store.getSnapshot().dossies.find((d) => d.id_imovel === id),
+};
